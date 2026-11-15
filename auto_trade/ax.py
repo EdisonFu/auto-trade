@@ -30,7 +30,7 @@ from ApplicationServices import (
     kAXValueCGPointType,
     kAXValueCGSizeType,
 )
-from Cocoa import NSRunningApplication
+from Cocoa import NSRunningApplication, NSURL
 
 BUNDLE_ID = "cn.com.10jqka.macstockPro"
 APP_PATH = "/Applications/同花顺.app"
@@ -893,32 +893,53 @@ class ThsAX:
         return out
 
     @staticmethod
-    def capture_window(bounds) -> str | None:
-        """按屏幕区域截取弹窗存到 state/, 返回路径; 失败返回 None(截图不影响自愈)。
+    def capture_window(blk: dict) -> str | None:
+        """截取遮挡弹窗存到 state/, 返回路径; 失败返回 None(截图不影响自愈)。
 
-        不用 screencapture -l <窗口号>: 23:47 实测主窗口下的 sheet 弹窗用 -l
-        截出来是整屏(3024x1718), OCR 坐标按弹窗尺寸换算后点偏, 连点 4 次
-        都没点中[已知晓]。按区域截 (-R) 拿到的就是弹窗所在矩形里最上层
-        的画面, 坐标比例与弹窗一一对应。熄屏时截不到, 先点亮。
+        先用 screencapture -l <窗口号> 单独截这个窗口(不受前后遮挡影响);
+        结果尺寸不像这个窗口(23:47 实测主窗口下的 sheet 截出整屏
+        3024x1718)才退回 -R 按区域截。只用 -R 不行: 11-15 22:29 实测
+        launchd 下弹窗不在最上层, -R 截到的是它背后的持仓表, OCR 认错。
+        熄屏时截不到, 先点亮。
         """
         try:
             SHOT_DIR.mkdir(parents=True, exist_ok=True)
-            path = SHOT_DIR / f"blocker_{datetime.now():%Y%m%d_%H%M%S}.png"
-            x, y, w, h = (int(round(v)) for v in bounds)
-            for _ in range(2):
-                if ThsAX._onscreen_windows() <= 0:   # 熄屏才点亮, 它会阻塞 1s
-                    subprocess.run(["caffeinate", "-u", "-t", "1"],
-                                   capture_output=True)
-                subprocess.run(["screencapture", "-x", "-R", f"{x},{y},{w},{h}",
-                                str(path)], capture_output=True, timeout=10)
-                if path.exists():
-                    return str(path)
-                time.sleep(0.5)
-            _LOG.warning("遮挡弹窗截图失败(区域 %s)", bounds)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            x, y, w, h = (int(round(v)) for v in blk["bounds"])
+            if ThsAX._onscreen_windows() <= 0:   # 熄屏才点亮, 它会阻塞 1s
+                subprocess.run(["caffeinate", "-u", "-t", "1"],
+                               capture_output=True)
+            path = SHOT_DIR / f"blocker_{stamp}.png"
+            subprocess.run(["screencapture", "-x", "-o", "-l", str(blk["id"]),
+                            str(path)], capture_output=True, timeout=10)
+            if path.exists() and ThsAX._shot_fits(path, w, h):
+                return str(path)
+            path.unlink(missing_ok=True)
+            path = SHOT_DIR / f"blocker_{stamp}_r.png"
+            subprocess.run(["screencapture", "-x", "-R", f"{x},{y},{w},{h}",
+                            str(path)], capture_output=True, timeout=10)
+            if path.exists():
+                return str(path)
+            _LOG.warning("遮挡弹窗截图失败(窗口 %s 区域 %s)", blk["id"], blk["bounds"])
             return None
         except Exception as e:                              # noqa: BLE001
             _LOG.warning("遮挡弹窗截图失败: %s", e)
             return None
+
+    @staticmethod
+    def _shot_fits(path, w: float, h: float) -> bool:
+        """截图宽高比是否与窗口一致(Retina 下像素是点数的 1~3 倍)。"""
+        try:
+            src = Quartz.CGImageSourceCreateWithURL(
+                NSURL.fileURLWithPath_(str(path)), None)
+            img = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
+            iw, ih = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+        except Exception:                                   # noqa: BLE001
+            return False
+        if not (w > 0 and h > 0 and iw and ih):
+            return False
+        sx, sy = iw / w, ih / h
+        return 0.9 <= sx <= 3.2 and abs(sx - sy) / sx < 0.08
 
     # 遮挡弹窗里可以安全点掉的按钮(按优先级)。只收"不提交任何东西"的:
     # 确定/确认/登录 一律不点 —— 它们可能报单或登录, 交给重启兜底。
@@ -935,7 +956,6 @@ class ThsAX:
         """
         try:
             import Vision                                    # noqa: PLC0415
-            from Foundation import NSURL                     # noqa: PLC0415
         except ImportError:
             _LOG.warning("未安装 pyobjc-framework-Vision, 遮挡弹窗只能重启处理")
             return []
@@ -981,12 +1001,37 @@ class ThsAX:
                 cx, cy = found[name]
                 x, y, w, h = blk["bounds"]
                 self.activate(timeout=3.0)
-                self._click_at(x + w * cx, y + h * cy)
+                px, py = x + w * cx, y + h * cy
+                # 坐标点击前确认该点最上层就是这个弹窗: 11-15 launchd 下弹窗
+                # 被主窗口压在后面, 直接点会落到主窗口的持仓表上
+                top = self._top_window_at(px, py)
+                if top != blk["id"]:
+                    _LOG.warning("遮挡弹窗[%s]所在位置最上层是窗口 %s 而非弹窗 %s, "
+                                 "不点, 改重启", name, top, blk["id"])
+                    return None, text
+                self._click_at(px, py)
                 _LOG.warning("遮挡弹窗点击[%s] (正文: %s)", name, redact(text)[:80])
                 return name, text
         _LOG.warning("遮挡弹窗未找到可安全点击的按钮, 识别到: %s",
                      redact(text)[:120])
         return None, text
+
+    @staticmethod
+    def _top_window_at(px: float, py: float):
+        """屏幕点 (px, py) 处最上层的普通窗口(0 层)号, 没有返回 None。"""
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly
+            | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        ) or []
+        for w in wins:                                   # 前 → 后
+            if w.get("kCGWindowLayer", 0) != 0 or w.get("kCGWindowAlpha", 1) < 0.2:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            if (b.get("X", 0) <= px <= b.get("X", 0) + b.get("Width", 0)
+                    and b.get("Y", 0) <= py <= b.get("Y", 0) + b.get("Height", 0)):
+                return w.get("kCGWindowNumber")
+        return None
 
     @staticmethod
     def _record_blocker(blk: dict, text: str, action: str, shot) -> None:
@@ -1060,7 +1105,7 @@ class ThsAX:
         for _ in range(4):
             # 先拉到前台: 区域截图截的是屏幕最上层, 被别的 App 盖住会截错
             self.activate(timeout=3.0)
-            shot = self.capture_window(blk["bounds"])
+            shot = self.capture_window(blk)
             shots.append(shot)
             # 券商拒单警告框(只有[确认])沿用原处理: 按[确认]即关, 0.4s,
             # 不能因为它被判成遮挡窗就重启同花顺

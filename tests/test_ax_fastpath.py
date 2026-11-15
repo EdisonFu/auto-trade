@@ -347,7 +347,7 @@ class TestBlockingWindow(unittest.TestCase):
         seq = []
         states = iter([{"id": 7, "bounds": (1, 2, 3, 4)}, None])
         self.ax.find_blocking_window = lambda: next(states)
-        self.ax.capture_window = lambda b: seq.append(("shot", b)) or "/tmp/x.png"
+        self.ax.capture_window = lambda b: seq.append(("shot", b["bounds"])) or "/tmp/x.png"
         self.ax.ocr_image = lambda p: [("请输入验证码", .5, .5, .1, .1)]
         self.ax.activate = lambda timeout=3.0: None
         self.ax._press_ax_safe_button = lambda blk: (None, "")
@@ -371,6 +371,7 @@ class TestBlockingWindow(unittest.TestCase):
                                        ("已知晓", .5, .88, .1, .05)]
         self.ax.activate = lambda timeout=3.0: None
         self.ax._click_at = lambda x, y: clicks.append((round(x), round(y)))
+        self.ax._top_window_at = lambda x, y: 7
         self.ax.quit_app = lambda: (_ for _ in ()).throw(AssertionError("no restart"))
         saved = A.wait_until
         A.wait_until = lambda cond, **k: cond()
@@ -419,6 +420,7 @@ class TestBlockingWindow(unittest.TestCase):
                                        ("取消", .57, .88, .05, .05)]
         self.ax.activate = lambda timeout=3.0: None
         self.ax._click_at = lambda x, y: clicks.append((round(x), round(y)))
+        self.ax._top_window_at = lambda x, y: 7
         name, _text = self.ax._click_safe_button(
             {"id": 7, "bounds": (0, 0, 100, 100)}, "/tmp/x.png")
         self.assertEqual(name, "取消")
@@ -470,6 +472,16 @@ class TestBlockingWindow(unittest.TestCase):
             A.wait_until = saved
         self.assertTrue(ok)
         self.assertEqual(A.pop_blocker_events()[0]["text"], "当日盈亏提示")
+
+    def test_ocr_click_skipped_when_popup_not_on_top(self):
+        # 11-15 launchd: 弹窗被主窗口压在后面, 坐标点会落到持仓表上
+        self.ax.ocr_image = lambda p: [("已知晓", .5, .88, .1, .05)]
+        self.ax.activate = lambda timeout=3.0: None
+        self.ax._top_window_at = lambda x, y: 80038          # 主窗口
+        self.ax._click_at = lambda x, y: (_ for _ in ()).throw(AssertionError("clicked"))
+        name, _text = self.ax._click_safe_button(
+            {"id": 79546, "bounds": (530, 316, 453, 292)}, "/tmp/x.png")
+        self.assertIsNone(name)
 
     def test_login_popup_cancel_never_clicked(self):
         # 11-13 09:25 重登框 OCR 结果含[取消], 但点了只是关框、会话仍断
