@@ -36,6 +36,8 @@ class Execution:
     msg: str
     resolved_price: float | None = None
     at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    # 是否点过[确定]: 之后的 error 单可能已报出, 上层据此判断要不要当持仓
+    maybe_sent: bool = False
 
 
 @dataclass
@@ -174,7 +176,8 @@ class Runner:
             result = self.trader.place(sig.side, sig.code, price, sig.amount,
                                        verify=self.cfg.verify_orders)
             executions.append(Execution(
-                asdict(sig), result.status.value, result.msg, resolved_price=price
+                asdict(sig), result.status.value, result.msg, resolved_price=price,
+                maybe_sent=result.maybe_sent,
             ))
 
             if on_result is not None:

@@ -228,6 +228,7 @@ class Trader:
 
         attempts = max(1, self.cfg.max_attempts if self.cfg.self_heal else 1)
         baseline: int | None = None
+        clicked_any = False
         res: Result | None = None
         for n in range(1, attempts + 1):
             _step_t0 = time.perf_counter()
@@ -269,6 +270,7 @@ class Trader:
                                   f"重试前复查到委托(第{n-1}次已报出)")
 
             res = self._place_once(side, code, price, amount, submit, verify)
+            clicked_any = clicked_any or res.maybe_sent
             if res.status in self._FINAL:
                 if n > 1:
                     res.msg = f"[第{n}次尝试] {res.msg}"
@@ -290,6 +292,9 @@ class Trader:
                               amount_str, None, "末次复查到委托")
         assert res is not None
         res.msg = f"[{attempts}次尝试均未完成] {res.msg}"
+        # 任何一次点过[确定]都算可能已报出, 不能只看最后一次: 11-13 前两次
+        # 点了确定(弹窗遮挡无确认框), 第3次连同花顺都没就绪
+        res.maybe_sent = res.maybe_sent or clicked_any
         return res
 
     def _place_once(

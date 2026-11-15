@@ -74,6 +74,15 @@ class TestEscalation(Base):
         self.assertEqual(r.status, Status.ERROR)
         self.assertEqual(self.calls, 3)
         self.assertIn("3次尝试均未完成", r.msg)
+        self.assertFalse(r.maybe_sent)
+
+    def test_maybe_sent_kept_when_last_attempt_never_clicked(self):
+        # 11-13: 前两次点过[确定], 第三次连就绪都没过 —— 仍要标"可能已报出"
+        tr = self.make()
+        self.script(tr, [R(Status.ERROR, sent=True), R(Status.ERROR)])
+        r = self.place(tr)
+        self.assertEqual(r.status, Status.ERROR)
+        self.assertTrue(r.maybe_sent)
 
     def test_not_ready_moves_to_next_level(self):
         tr = self.make()
