@@ -617,10 +617,11 @@ class ThsAX:
         if verify:
             # 读回只能证明控件显示对了,不能证明应用层收到 —— 后者由
             # read_state() 的联动字段判断。这里只用来省掉固定 settle。
-            # 超时压到 0.2s: 实测键盘值其实已落, 严格相等读回不上但
-            # 归一化后一致; 即便真的失败, 回退 AXValue 也只需几十毫秒。
+            # 2026-11-23: 曾把超时压到 0.6s 想提速, 但 11-10~11-19 实盘日志里
+            # 回退告警一次都没出现, 缩短没有带来任何收益, 只让开盘时余量变薄。
+            # 恢复 1.2s, 与过去几周实盘表现一致。
             if wait_until(lambda: same_value(self.read(element), text),
-                          timeout=max(self.settle * 2, 0.2),
+                          timeout=max(self.settle * 4, 1.0),
                           interval=0.02) is None:
                 # 键盘路径失败(多见于退格没清干净导致新值追加不进去):
                 # 回退到 AXValue 直写。实测同花顺能收到并触发联动,
