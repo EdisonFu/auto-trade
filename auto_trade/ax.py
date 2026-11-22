@@ -136,6 +136,28 @@ def redact(text: str) -> str:
     return text
 
 
+def same_value(actual: str, expected: str) -> bool:
+    """读回比对: 容忍同花顺的格式化, 但不接受错值。
+
+    2026-11-18 实盘分段计时显示"填代码 1.041s" —— 正好是读回超时,
+    说明键盘输入其实已经落值, 只是 AX 读回的字符串与预期不完全相等
+    (前导零/空白/价格小数位)。严格相等只能吃满超时再回退 AXValue,
+    每单白等约 1s。这里按语义归一化后比较。
+    """
+    a = (actual or "").strip()
+    b = (expected or "").strip()
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    if a.isdigit() and b.isdigit():
+        return a.lstrip("0") == b.lstrip("0")
+    try:
+        return abs(float(a) - float(b)) < 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
 def attr(element, name):
     err, value = AXUIElementCopyAttributeValue(element, name, None)
     return value if err == 0 else None
@@ -595,8 +617,10 @@ class ThsAX:
         if verify:
             # 读回只能证明控件显示对了,不能证明应用层收到 —— 后者由
             # read_state() 的联动字段判断。这里只用来省掉固定 settle。
-            if wait_until(lambda: self.read(element) == text,
-                          timeout=max(self.settle * 4, 1.0),
+            # 超时压到 0.2s: 实测键盘值其实已落, 严格相等读回不上但
+            # 归一化后一致; 即便真的失败, 回退 AXValue 也只需几十毫秒。
+            if wait_until(lambda: same_value(self.read(element), text),
+                          timeout=max(self.settle * 2, 0.2),
                           interval=0.02) is None:
                 # 键盘路径失败(多见于退格没清干净导致新值追加不进去):
                 # 回退到 AXValue 直写。实测同花顺能收到并触发联动,
@@ -604,7 +628,7 @@ class ThsAX:
                 _LOG.warning("输入回退: 键盘读回超时 %.2fs, 改用 AXValue 直写",
                              time.perf_counter() - t0)
                 AXUIElementSetAttributeValue(element, "AXValue", text)
-                if wait_until(lambda: self.read(element) == text,
+                if wait_until(lambda: same_value(self.read(element), text),
                               timeout=1.0, interval=0.02) is None:
                     _LOG.warning("AXValue 直写读回仍不一致, 等待 settle %.2fs",
                                  self.settle)
@@ -616,7 +640,7 @@ class ThsAX:
         """直接写 AXValue 并读回校验。只用于数量/价格框 —— 代码框必须用
         type_text 发真实按键, 否则同花顺不联动。读回不一致则退回逐键输入。"""
         AXUIElementSetAttributeValue(element, "AXValue", text)
-        if wait_until(lambda: self.read(element) == text,
+        if wait_until(lambda: same_value(self.read(element), text),
                       timeout=0.5, interval=0.02) is None:
             _LOG.warning("set_value 读回不一致, 回退键盘输入")
             self.type_text(element, text)
