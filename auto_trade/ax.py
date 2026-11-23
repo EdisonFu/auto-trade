@@ -1715,6 +1715,84 @@ class ThsAX:
                 return
         raise AXError("未找到[委托]页签")
 
+    def read_positions(self) -> list[dict]:
+        """读持仓表 (只读)。找不到页签或读不到表返回空列表。
+
+        用途: 委托表成交状态会滞后(11-17~19 连续三天 09:35 全是"已报",
+        实际全部成交), 判断"到底买到没有"必须以持仓为准。这里只切换下方
+        页签做解析, 结束时自动切回[委托]页签, 不影响后续读表循环。
+        股东账号等字段由调用方脱敏, 不要写进日志。
+        """
+        try:
+            if not self._open_bottom_tab("持仓"):
+                return []
+            wait_until(lambda: bool(self._position_cells()),
+                       timeout=2.5, interval=0.05, settle=0.2)
+            return self._parse_table(self._position_cells())
+        finally:
+            try:
+                self.open_orders_tab()          # 归位: 后续循环读的是委托表
+            except Exception:                   # noqa: BLE001
+                pass
+
+    def _open_bottom_tab(self, title: str) -> bool:
+        """点下方页签(委托/成交/持仓/资金明细)。"""
+        for el in attr(self.window(), "AXChildren") or []:
+            if str(attr(el, "AXRole") or "") != "AXButton":
+                continue
+            if str(attr(el, "AXTitle") or "").strip() != title:
+                continue
+            _x, y, _w, _h = geom(el)
+            if 360 <= y <= 395:
+                self.press(el)
+                return True
+        return False
+
+    def _position_cells(self) -> list[tuple[float, float, str]]:
+        cells: list[tuple[float, float, str]] = []
+
+        def walk(el, depth=0):
+            if depth > 18:
+                return
+            text = str(attr(el, "AXValue") or attr(el, "AXTitle") or "").strip()
+            x, y, _w, _h = geom(el)
+            if text and 380 <= y <= 900:
+                cells.append((y, x, text))
+            for c in attr(el, "AXChildren") or []:
+                walk(c, depth + 1)
+
+        walk(self.window())
+        return cells
+
+    @staticmethod
+    def _parse_table(cells: list[tuple[float, float, str]]) -> list[dict]:
+        """把 (y, x, 文本) 单元格按行拼成 {表头: 值}。
+
+        表头按"含 证券代码 的那一行"定位 —— 表格上方还有页签按钮等零散
+        文本, 不能假设第一行就是表头。
+        """
+        from collections import defaultdict
+        rows: dict[int, list[tuple[float, str]]] = defaultdict(list)
+        for y, x, t in cells:
+            rows[round(y)].append((x, t))
+        ys = sorted(rows)
+        hdr = None
+        for i, y in enumerate(ys):
+            vals = [t for _x, t in sorted(rows[y])]
+            if "证券代码" in vals:
+                hdr = (i, vals)
+                break
+        if hdr is None:
+            return []
+        i0, header = hdr
+        out = []
+        for y in ys[i0 + 1:]:
+            vals = [t for _x, t in sorted(rows[y])]
+            if len(vals) < 3 or vals == ["按钮"]:
+                continue
+            out.append(dict(zip(header, vals)))
+        return out
+
     def show_all_orders(self) -> bool:
         """取消「只显示可撤委托」, 否则废单/已成交根本不在表里。
 
