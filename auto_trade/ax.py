@@ -1735,6 +1735,28 @@ class ThsAX:
             except Exception:                   # noqa: BLE001
                 pass
 
+    def read_deals(self) -> list[dict]:
+        """读当日成交表 (只读)。找不到页签或读不到表返回空列表。
+
+        列: 成交日期 / 成交时间 / 证券代码 / 证券名称 / 操作 / 成交数量 /
+            成交均价 / 成交金额 / 合同编号 / 成交编号 / 成交类别
+
+        委托表的"成交数量/成交价格"经常滞后(甚至备注已显示"已成"而成交价
+        仍为 0.000), 成交表才是真实成交价。卖出报告的收益率以它为准。
+        结束时切回[委托]页签。
+        """
+        try:
+            if not self._open_bottom_tab("成交"):
+                return []
+            wait_until(lambda: bool(self._position_cells()),
+                       timeout=2.5, interval=0.05, settle=0.3)
+            return self._parse_table(self._position_cells())
+        finally:
+            try:
+                self.open_orders_tab()
+            except Exception:                   # noqa: BLE001
+                pass
+
     def _open_bottom_tab(self, title: str) -> bool:
         """点下方页签(委托/成交/持仓/资金明细)。"""
         for el in attr(self.window(), "AXChildren") or []:
