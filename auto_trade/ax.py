@@ -1837,6 +1837,73 @@ class ThsAX:
             except Exception:                   # noqa: BLE001
                 pass
 
+    # ------------------------------------------------------------------
+    # 撤单 (09:31 追价用)
+    # ------------------------------------------------------------------
+    def cancel_buy_orders(self) -> dict:
+        """点[撤买]撤销当日所有未成交买单, 并处理确认框。
+
+        同花顺没有"撤单笔"按钮, 只有 全撤/撤买/撤卖。买入段里委托表内
+        的买单全部是本策略本批下的, 所以"撤买"语义等价于"撤掉本批未成交
+        的买单"。调用方必须随后**重读委托表确认**撤单真的生效, 才能重挂。
+
+        返回 {"clicked": [确认框按钮名...]}。找不到按钮抛 AXError。
+        """
+        self.open_orders_tab()
+        btn = self._bottom_button("撤买")
+        if btn is None:
+            raise AXError("未找到[撤买]按钮")
+        self.press(btn)
+        time.sleep(0.4)
+        clicked = []
+        for _ in range(3):
+            name = self._confirm_cancel_dialog()
+            if name is None:
+                break
+            clicked.append(name)
+            time.sleep(0.5)
+        return {"clicked": clicked}
+
+    def _bottom_button(self, title: str):
+        """下方页签区的按钮(今天/全撤/撤买/撤卖, y≈405~412)。"""
+        for el in attr(self.window(), "AXChildren") or []:
+            if str(attr(el, "AXRole") or "") != "AXButton":
+                continue
+            if str(attr(el, "AXTitle") or "").strip() != title:
+                continue
+            _x, y, _w, _h = geom(el)
+            if 395 <= y <= 425:
+                return el
+        return None
+
+    def _confirm_cancel_dialog(self) -> str | None:
+        """处理撤单确认框。只在文本明确含"撤"时才点确认。
+
+        兜底原则: 认不出确认框就不点 —— 宁可撤单没生效(调用方会发现并
+        放弃追价), 也不能把别的弹窗点掉。
+        """
+        for sh in self._sheets():
+            texts: list[str] = []
+            yes = None
+            stack = [(sh, 0)]
+            while stack:
+                el, d = stack.pop()
+                if d > 10:
+                    continue
+                role = str(attr(el, "AXRole") or "")
+                t = str(attr(el, "AXValue") or attr(el, "AXTitle") or "").strip()
+                if role == "AXStaticText" and t:
+                    texts.append(t)
+                elif role == "AXButton" and t in ("确定", "确认", "是", "撤单"):
+                    if yes is None:
+                        yes = (t, el)
+                for c in attr(el, "AXChildren") or []:
+                    stack.append((c, d + 1))
+            if yes is not None and any("撤" in t for t in texts):
+                self.press(yes[1])
+                return yes[0]
+        return None
+
     def _open_bottom_tab(self, title: str) -> bool:
         """点下方页签(委托/成交/持仓/资金明细)。"""
         for el in attr(self.window(), "AXChildren") or []:
