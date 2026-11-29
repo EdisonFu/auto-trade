@@ -100,6 +100,8 @@ class TestFastPathPanel(unittest.TestCase):
         ax.find_panel = lambda: panel
         ax.find_confirm_dialog = lambda: None
         ax.read = lambda el: el._value
+        ax._sheets = lambda: []
+        ax._linkage_left = lambda _p: False   # 不读真实界面的联动区
         ax.reset = lambda _panel: (_ for _ in ()).throw(
             AssertionError("reset should be skipped"))
 
