@@ -172,3 +172,87 @@ class TestDirectCodeFill(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPanelReuse(unittest.TestCase):
+    """批次内第 2、3 笔复用上一笔的面板(直写清空), 不再点[重填]/重新找面板。"""
+
+    def _trader(self):
+        tr = Trader(Config(dry_run=True, fast_fill=True, recognize_timeout=0.3))
+        panel = type("P", (), {})()
+        panel.code, panel.price, panel.amount = object(), object(), object()
+        panel.submit, panel.direction, panel.submit_title = object(), "买入", "确定买入"
+        vals = {panel.code: "", panel.price: "", panel.amount: ""}
+        ax, calls = tr.ax, []
+        ax.dismiss_error_dialog = lambda: None
+        tr.switch = lambda side: (calls.append(("switch", side)), panel)[1]
+        ax.clear_panel = lambda p: (calls.append("clear"),
+                                    [vals.__setitem__(k, "") for k in vals], True)[2]
+        ax.read = lambda el: vals.get(el, "")
+        ax.set_code = lambda el, c: vals.__setitem__(el, c)
+        ax.set_value = lambda el, v: vals.__setitem__(el, v)
+        ax.read_state = lambda _p: A.PanelState(
+            code=vals[panel.code], price=vals[panel.price], amount=vals[panel.amount],
+            stock_name="X", limit_up="99", limit_down="1", available="可买:9999股")
+        return tr, calls
+
+    def test_second_order_reuses_panel(self):
+        tr, calls = self._trader()
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        tr._place_once("buy", "002584", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(calls, [("switch", "buy"), "clear"])
+
+    def test_side_change_goes_full_reset(self):
+        tr, calls = self._trader()
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        tr._place_once("sell", "002584", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(calls, [("switch", "buy"), ("switch", "sell")])
+
+    def test_failed_order_drops_cached_panel(self):
+        tr, calls = self._trader()
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        tr.ax.read_state = lambda _p: A.PanelState()        # 下一笔识别失败
+        r = tr._place_once("buy", "002584", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(r.status, Status.UNRECOGNIZED)
+        tr._place_once("buy", "000001", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(calls[-1], ("switch", "buy"))       # 不复用失败那笔的面板
+
+    def test_clear_failure_falls_back(self):
+        tr, calls = self._trader()
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        tr.ax.clear_panel = lambda p: False
+        tr._place_once("buy", "002584", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(calls[-1], ("switch", "buy"))
+
+    def test_prime_caches_panel(self):
+        tr, calls = self._trader()
+        tr.ensure_ready = lambda: (True, "ok")
+        self.assertEqual(tr.prime("buy"), (True, "ok"))
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        self.assertEqual(calls, [("switch", "buy"), "clear"])
+
+
+class TestLateErrorDialog(unittest.TestCase):
+    def test_dismissed_before_submit(self):
+        tr = Trader(Config(dry_run=False, auto_confirm=False, fast_fill=True,
+                           recognize_timeout=0.3, max_amount_per_order=1e9,
+                           max_turnover_per_day=1e9))
+        panel = type("P", (), {})()
+        panel.code, panel.price, panel.amount = object(), object(), object()
+        panel.submit, panel.direction, panel.submit_title = object(), "买入", "确定买入"
+        vals = {panel.code: "", panel.price: "", panel.amount: ""}
+        ax, seq = tr.ax, []
+        tr.switch = lambda side: panel
+        ax.read = lambda el: vals.get(el, "")
+        ax.set_code = lambda el, c: vals.__setitem__(el, c)
+        ax.set_value = lambda el, v: vals.__setitem__(el, v)
+        ax.read_state = lambda _p: A.PanelState(
+            code=vals[panel.code], price=vals[panel.price], amount=vals[panel.amount],
+            stock_name="X", limit_up="99", limit_down="1", available="可买:9999股")
+        pending = ["[260200][可用资金不足]", None, None]
+        ax.dismiss_error_dialog = lambda: (seq.append("dismiss"), pending.pop(0))[1]
+        ax.press = lambda el: seq.append("press")
+        ax.find_confirm_dialog = lambda deep=True: None
+        ax.find_blocking_window = lambda: None
+        tr._place_once("buy", "600303", 9.0, 100, submit=True, verify=False)
+        self.assertLess(seq.index("dismiss", 1), seq.index("press"))

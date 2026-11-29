@@ -59,6 +59,9 @@ class Trader:
         self._orders_snap: tuple[float, list] | None = None
         # 预热刚确认过界面干净: 仅下一笔可跳过报错框扫描, 用后即清
         self._last_clean = False
+        # 上一笔正常报出后留下的面板 (side, panel): 下一笔同方向时直写清空
+        # 复用, 不再点[重填]/重新找面板。用后即清, 只有成功报出才放回。
+        self._fast_panel: tuple[str, Panel] | None = None
 
     def _logger(self) -> logging.Logger:
         log = logging.getLogger("auto_trade")
@@ -111,6 +114,19 @@ class Trader:
         因此每单之前都走一次归位,而不是只切 tab。
         """
         return self.ax.reset_to_order_page(side)
+
+    def prime(self, side: str = "buy") -> tuple[bool, str]:
+        """开盘前最后一刻把下单页准备好: 就绪检查 + 归位 + 缓存面板。
+
+        live_trader 在 09:24:50 调用, 09:25 第一笔就能跳过就绪检查
+        (ready_cache_s 内)与归位(约 0.3s)。失败不影响下单, 第一笔照常走完整路径。
+        """
+        ok, why = self.ensure_ready()
+        if not ok:
+            return False, why
+        panel = self.switch(side)
+        self._fast_panel = (side, panel) if self.cfg.fast_fill else None
+        return True, why
 
     def ensure_ready(self) -> tuple[bool, str]:
         """确保同花顺可下单: 没开就拉起、窗口被关就唤回、掉登录就重登。
@@ -320,7 +336,16 @@ class Trader:
                 self.ax.dismiss_error_dialog()
             self._last_clean = False
             _mark("清错误框")
-            panel = self.switch(side)
+            cached, self._fast_panel = self._fast_panel, None
+            panel = None
+            if cached is not None and cached[0] == side:
+                try:
+                    if self.ax.clear_panel(cached[1]):
+                        panel = cached[1]
+                except AXError:
+                    panel = None
+            if panel is None:
+                panel = self.switch(side)
             _mark("归位下单页")
 
             # 1) 代码 —— 必须先填,同花顺据此联动
@@ -344,7 +369,7 @@ class Trader:
                 lambda: (lambda x: x if x.recognized
                          and same_value(x.code, code) else None)(
                     self.ax.read_state(panel)),
-                timeout=self.cfg.recognize_timeout, interval=0.03,
+                timeout=self.cfg.recognize_timeout, interval=0.01,
             )
             if st is None:
                 st = self.ax.read_state(panel)
@@ -406,18 +431,28 @@ class Trader:
             self.log.info("就绪 %s | %s", side, st.summary())
 
             if not do_submit:
+                self._fast_panel = (side, panel)
                 return Result(Status.FILLED_ONLY, side, code, price_str,
                               amount_str, st, "dry_run:已填值未提交")
 
             # 4) 点[确定买入/卖出] —— 这一步只会弹出二次确认框,并未报单
+            # 上一笔确认后券商拒单的警告框可能刚弹出(提速后两笔间隔只剩
+            # 零点几秒), 压着它点[确定]不会出确认框。点之前只查顶层 sheet(约4ms)。
+            late = self.ax.dismiss_error_dialog()
+            if late:
+                self.log.warning("点确定前关掉了警告框(多半是上一笔被拒): %s",
+                                 redact(late)[:120])
             self.log.info("点击[%s]", panel.submit_title)
             maybe_sent = True
             self.ax.press(panel.submit)
             _mark("点击确定")
-            # 轮询确认框出现,不盲等 —— 通常 200~400ms 就弹出来了
-            dlg = wait_until(self.ax.find_confirm_dialog,
+            # 轮询确认框出现,不盲等 —— 点击返回后通常 40~70ms 就弹出来了。
+            # 轮询只看顶层 sheet(4ms/次), 超时再整树查一次兼容改版。
+            dlg = wait_until(lambda: self.ax.find_confirm_dialog(deep=False),
                              timeout=max(self.cfg.post_submit_wait * 2, 3.0),
-                             interval=0.05)
+                             interval=0.01)
+            if dlg is None:
+                dlg = self.ax.find_confirm_dialog()
             if dlg is None:
                 msg = "点击后未出现二次确认框,状态不明,请人工核对"
                 blk = self.ax.find_blocking_window()
@@ -471,6 +506,7 @@ class Trader:
 
             self.ax.confirm_order(dlg)
             _mark("确认报出")
+            self._fast_panel = (side, panel)
             self._state["count"] += 1
             self._state["turnover"] += price * amount
             self._save()
