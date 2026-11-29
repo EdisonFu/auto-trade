@@ -223,6 +223,7 @@ class TestFastFillGuards(unittest.TestCase):
         tr.ax.set_value = lambda el, text: calls.append(("set", el, text))
         tr.ax.read = lambda el: el._value
         tr.ax.dismiss_error_dialog = lambda: None
+        tr.ax._linkage_left = lambda _p: False      # 归位后联动区为空
         tr.ensure_ready = lambda: (True, "stub")
 
         r = tr.place("buy", "600303", 2.70, 100)
@@ -561,7 +562,8 @@ class TestBlockingWindow(unittest.TestCase):
         tr.ax.read = lambda el: el._value
         tr.ax.dismiss_error_dialog = lambda: None
         tr.ax.press = lambda el: None
-        tr.ax.find_confirm_dialog = lambda: None
+        tr.ax.find_confirm_dialog = lambda deep=True: None
+        tr.ax._linkage_left = lambda _p: False      # 归位后联动区为空
         tr.ax.find_blocking_window = lambda: {"id": 7, "bounds": (530, 316, 453, 292)}
         tr.cfg.post_submit_wait = 0.01
         tr._ready_at = 1e18

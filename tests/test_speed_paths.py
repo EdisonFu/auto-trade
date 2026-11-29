@@ -128,6 +128,7 @@ class TestDirectCodeFill(unittest.TestCase):
         ax = tr.ax
         ax.dismiss_error_dialog = lambda: None
         tr.switch = lambda side: panel
+        ax._linkage_left = lambda p: False
         ax.read = lambda el: vals.get(el, "")
         ax.set_code = lambda el, c: (calls.append("set_code"), vals.__setitem__(el, c))
         ax.type_text = lambda el, c: (calls.append(("type", c)), vals.__setitem__(el, c))
@@ -188,6 +189,8 @@ class TestPanelReuse(unittest.TestCase):
         tr.switch = lambda side: (calls.append(("switch", side)), panel)[1]
         ax.clear_panel = lambda p: (calls.append("clear"),
                                     [vals.__setitem__(k, "") for k in vals], True)[2]
+        ax._sheets = lambda: []
+        ax._linkage_left = lambda p: not vals[panel.code] and False
         ax.read = lambda el: vals.get(el, "")
         ax.set_code = lambda el, c: vals.__setitem__(el, c)
         ax.set_value = lambda el, v: vals.__setitem__(el, v)
@@ -224,6 +227,15 @@ class TestPanelReuse(unittest.TestCase):
         tr._place_once("buy", "002584", 8.0, 100, submit=False, verify=False)
         self.assertEqual(calls[-1], ("switch", "buy"))
 
+    def test_leftover_sheet_forces_full_reset(self):
+        # 上一笔的确认框/警告框还在: 不能复用面板, 必须走完整归位去取消它
+        tr, calls = self._trader()
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        tr.ax._sheets = lambda: [object()]
+        tr._place_once("buy", "002584", 8.0, 100, submit=False, verify=False)
+        self.assertEqual(calls[-1], ("switch", "buy"))
+        self.assertNotIn("clear", calls)
+
     def test_prime_caches_panel(self):
         tr, calls = self._trader()
         tr.ensure_ready = lambda: (True, "ok")
@@ -243,6 +255,7 @@ class TestLateErrorDialog(unittest.TestCase):
         vals = {panel.code: "", panel.price: "", panel.amount: ""}
         ax, seq = tr.ax, []
         tr.switch = lambda side: panel
+        ax._linkage_left = lambda p: False
         ax.read = lambda el: vals.get(el, "")
         ax.set_code = lambda el, c: vals.__setitem__(el, c)
         ax.set_value = lambda el, v: vals.__setitem__(el, v)
@@ -256,3 +269,45 @@ class TestLateErrorDialog(unittest.TestCase):
         ax.find_blocking_window = lambda: None
         tr._place_once("buy", "600303", 9.0, 100, submit=True, verify=False)
         self.assertLess(seq.index("dismiss", 1), seq.index("press"))
+
+
+class TestStaleLinkageGuard(unittest.TestCase):
+    """联动区残留上一只票时, 填代码前必须先清掉 (故障演练 case13)。"""
+
+    def _trader(self, linkage_seq, reset_ok=True):
+        tr = Trader(Config(dry_run=True, fast_fill=True, recognize_timeout=0.3))
+        panel = type("P", (), {})()
+        panel.code, panel.price, panel.amount = object(), object(), object()
+        panel.submit, panel.direction, panel.submit_title = object(), "买入", "确定买入"
+        vals = {panel.code: "", panel.price: "", panel.amount: ""}
+        ax, calls = tr.ax, []
+        ax.dismiss_error_dialog = lambda: None
+        tr.switch = lambda side: panel
+        seq = list(linkage_seq)
+        ax._linkage_left = lambda p: seq.pop(0) if seq else False
+        ax.reset = lambda p: (calls.append("reset"), reset_ok)[1]
+        ax.reset_to_order_page = lambda side: (calls.append("full"), panel)[1]
+        ax.read = lambda el: vals.get(el, "")
+        ax.set_code = lambda el, c: (calls.append("set_code"), vals.__setitem__(el, c))
+        ax.set_value = lambda el, v: vals.__setitem__(el, v)
+        ax.read_state = lambda _p: A.PanelState(
+            code=vals[panel.code], price=vals[panel.price], amount=vals[panel.amount],
+            stock_name="X", limit_up="99", limit_down="1", available="可买:9999股")
+        return tr, calls
+
+    def test_clean_panel_no_extra_work(self):
+        tr, calls = self._trader([False])
+        tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        self.assertEqual(calls, ["set_code"])
+
+    def test_stale_linkage_reset_before_fill(self):
+        tr, calls = self._trader([True, False])
+        r = tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        self.assertEqual(calls[:2], ["reset", "set_code"])
+        self.assertEqual(r.status, Status.FILLED_ONLY)
+
+    def test_unclearable_linkage_refuses(self):
+        tr, calls = self._trader([True] * 99, reset_ok=False)
+        r = tr._place_once("buy", "600303", 9.0, 100, submit=False, verify=False)
+        self.assertEqual(r.status, Status.ERROR)
+        self.assertNotIn("set_code", calls)

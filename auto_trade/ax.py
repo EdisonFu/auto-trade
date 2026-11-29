@@ -658,6 +658,11 @@ class ThsAX:
             _LOG.warning("代码直写读回不一致, 回退键盘输入")
             self.type_text(element, code)
 
+    def _linkage_left(self, panel: Panel) -> bool:
+        """联动区(名称/涨跌停)是否还显示着某只票。"""
+        st = self.read_state(panel)
+        return bool(st.stock_name) or st.limit_up not in ("", "- -")
+
     def clear_panel(self, panel: Panel, timeout: float = 0.6) -> bool:
         """直写清空三个输入框, 并等联动字段(名称/涨跌停)一起清掉。
 
@@ -668,12 +673,18 @@ class ThsAX:
         """
         for el in (panel.code, panel.amount, panel.price):
             AXUIElementSetAttributeValue(el, "AXValue", "")
-        st = wait_until(lambda: (lambda x: x if not (x.code or x.price or x.amount
-                                                     or x.recognized) else None)(
-            self.read_state(panel)), timeout=timeout, interval=0.01)
-        if st is None:
-            _LOG.warning("clear_panel 未清干净, 进入完整归位")
-        return st is not None
+        def clean():
+            x = self.read_state(panel)
+            return x if not (x.code or x.price or x.amount or x.stock_name
+                             or x.limit_up not in ("", "- -")) else None
+        if wait_until(clean, timeout=timeout, interval=0.01) is not None:
+            return True
+        # 警告框刚关时直写清空不会让联动区复位, 点[重填]才行(实测)
+        if panel.reset is not None and self.reset(panel) \
+                and wait_until(clean, timeout=0.5, interval=0.01) is not None:
+            return True
+        _LOG.warning("clear_panel 未清干净, 进入完整归位")
+        return False
 
     def set_value(self, element, text: str) -> None:
         """直接写 AXValue 并读回校验。用于数量/价格框; 代码框用 set_code
@@ -2002,12 +2013,17 @@ class ThsAX:
             # 没有任何 sheet 就不可能有确认框, 省掉整树扫描(约 0.1s/单)
             if cur.direction == want0 and (not self._sheets()
                                            or self.find_confirm_dialog() is None):
-                # 三个输入框均已确认空白(连续两次读回)时面板可复用,
-                # 避免每笔重复点击[重填]。有残留则仍走 reset + 完整归位。
+                # 三个输入框均已确认空白(连续两次读回)且联动区(名称/涨跌停)
+                # 也已清空时面板可复用, 避免每笔重复点击[重填]。
+                # 2026-11-29 故障演练: 警告框关闭后代码框被直写清空, 联动区
+                # 却仍显示上一只(西陇科学 涨停 9.60), 只看输入框会复用它,
+                # 下一只直写代码后会短暂读到旧涨停价而被误拦。联动区没清就
+                # 点[重填], 它会把联动区一起清掉。
                 if not (self.read(cur.code) or self.read(cur.price)
                         or self.read(cur.amount)):
                     if not (self.read(cur.code) or self.read(cur.price)
-                            or self.read(cur.amount)):
+                            or self.read(cur.amount)) \
+                            and not self._linkage_left(cur):
                         return cur
                 if self.reset(cur):
                     return cur

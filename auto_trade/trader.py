@@ -338,14 +338,33 @@ class Trader:
             _mark("清错误框")
             cached, self._fast_panel = self._fast_panel, None
             panel = None
+            # 复用前提: 界面上没有任何 sheet。遗留的确认框/警告框会压在面板上,
+            # 直写照样成功、联动照样出来, 但点[确定]后读到的是**旧**确认框
+            # (2026-11-29 故障演练: 读到上一只 002584 的框, 靠内容核对才拦下,
+            # 本单漏下)。有 sheet 就走完整归位, 由它取消遗留确认框。
             if cached is not None and cached[0] == side:
                 try:
-                    if self.ax.clear_panel(cached[1]):
+                    if not self.ax._sheets() and self.ax.clear_panel(cached[1]):
                         panel = cached[1]
                 except AXError:
                     panel = None
             if panel is None:
                 panel = self.switch(side)
+            # 最后一道: 填代码前联动区必须是空的。否则直写/键盘填入新代码后,
+            # 识别判据(联动非空 且 代码框==本单代码)会被上一只票的名称/涨跌停
+            # 立刻满足, 用旧涨停价做校验(2026-11-29 故障演练: 警告框关闭后
+            # 联动区残留, 600206 被按西陇科学的涨停 9.60 误拦)。正常路径只多
+            # 一次 read_state(约 0.016s)。
+            if self.ax._linkage_left(panel):
+                if not (self.ax.reset(panel) and wait_until(
+                        lambda: not self.ax._linkage_left(panel),
+                        timeout=0.8, interval=0.02)):
+                    panel = self.ax.reset_to_order_page(side)
+                    if self.ax._linkage_left(panel):
+                        msg = "下单面板联动区残留上一只票, 无法清除, 拒绝填单"
+                        self.log.error(msg)
+                        return Result(Status.ERROR, side, code, price_str,
+                                      amount_str, self.ax.read_state(panel), msg)
             _mark("归位下单页")
 
             # 1) 代码 —— 必须先填,同花顺据此联动
