@@ -14,7 +14,7 @@ from datetime import date
 from enum import Enum
 
 from .ax import (AXError, LoginRefused, Panel, PanelState, ThsAX,
-                 redact, wait_until)
+                 redact, same_value, wait_until)
 from .config import Config
 
 
@@ -325,8 +325,12 @@ class Trader:
 
             # 1) 代码 —— 必须先填,同花顺据此联动
             # 联动是异步的(要回服务端查名称/涨跌停),填完立刻读会得到空值,
-            # 故轮询等到 recognized 或超时。
-            self.ax.type_text(panel.code, code)
+            # 故轮询等到 recognized 或超时。fast_fill 时直写(见 ax.set_code),
+            # 前提是归位已确认代码框为空, 否则退回键盘。
+            if self.cfg.fast_fill and not self.ax.read(panel.code):
+                self.ax.set_code(panel.code, code)
+            else:
+                self.ax.type_text(panel.code, code)
             _mark("填代码")
             # 页面重建后旧引用写入会静默失败(值进不去也不报错),
             # 检测到没写进去就重新定位面板再试一次。
@@ -334,10 +338,13 @@ class Trader:
                 self.log.debug("代码未写入, 重新定位面板")
                 panel = self.ax.reset_to_order_page(side)
                 self.ax.type_text(panel.code, code)
+            # 识别判据加上"代码框==本单代码": 直写后极短时间内名称/涨跌停
+            # 可能还是上一只票的, 只看 recognized 会提前放行。
             st = wait_until(
-                lambda: (lambda x: x if x.recognized else None)(
+                lambda: (lambda x: x if x.recognized
+                         and same_value(x.code, code) else None)(
                     self.ax.read_state(panel)),
-                timeout=self.cfg.recognize_timeout, interval=0.08,
+                timeout=self.cfg.recognize_timeout, interval=0.03,
             )
             if st is None:
                 st = self.ax.read_state(panel)

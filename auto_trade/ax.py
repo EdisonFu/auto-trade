@@ -637,9 +637,28 @@ class ThsAX:
         else:
             time.sleep(self.settle)
 
+    def set_code(self, element, code: str) -> None:
+        """代码框直写 AXValue(约 0.01s), 替代逐键输入(约 0.55s)。
+
+        2026-11-29 演练实测: 60 只真实候选直写后全部联动出名称/涨跌停
+        (识别中位 0.17s, 最慢 0.28s), 与键盘路径一致。前提是框原本为空 ——
+        上一单没清掉时, 名称/涨跌停会短暂保留上一只票的值, 被误判为"已识别"。
+        调用方(Trader._place_once)只在 reset_to_order_page 确认三框全空后调用,
+        识别判据另外要求代码框读回等于本单代码。读回不一致则退回键盘。
+
+        必须先聚焦代码框: 焦点在价格/数量框时直写能落值, 但同花顺不联动
+        (演练实测 3/3 不识别); 聚焦后直写 3/3 识别。
+        """
+        self.focus(element)
+        AXUIElementSetAttributeValue(element, "AXValue", code)
+        if wait_until(lambda: same_value(self.read(element), code),
+                      timeout=0.3, interval=0.02) is None:
+            _LOG.warning("代码直写读回不一致, 回退键盘输入")
+            self.type_text(element, code)
+
     def set_value(self, element, text: str) -> None:
-        """直接写 AXValue 并读回校验。只用于数量/价格框 —— 代码框必须用
-        type_text 发真实按键, 否则同花顺不联动。读回不一致则退回逐键输入。"""
+        """直接写 AXValue 并读回校验。用于数量/价格框; 代码框用 set_code
+        (要先聚焦才会联动)。读回不一致则退回逐键输入。"""
         AXUIElementSetAttributeValue(element, "AXValue", text)
         if wait_until(lambda: same_value(self.read(element), text),
                       timeout=0.5, interval=0.02) is None:
@@ -713,8 +732,19 @@ class ThsAX:
         不能复用 find_confirm_dialog —— 后者要求正文含"委托/证券代码"
         才算数, 而警告框正文是错误码(如 [260200][可用资金不足]), 会被判空。
         这里独立扫描: 只有[确认]没有[取消], 且正文命中错误关键词。
+        警告框同样是顶层 AXSheet; 没有任何 sheet 时直接返回(约 4ms,
+        原先每单整树扫描约 0.1s)。sheet 存在但不像警告框时仍整树兜底。
         """
-        win = self.window()
+        sheets = self._sheets()
+        if not sheets:
+            return None
+        for sh in sheets:
+            dlg = self._error_in(sh)
+            if dlg is not None:
+                return dlg
+        return self._error_in(self.window())
+
+    def _error_in(self, win) -> dict | None:
         texts, confirm, cancel = [], None, None
 
         def walk(el, depth=0):
@@ -1232,14 +1262,29 @@ class ThsAX:
             return name
         return None
 
+    def _sheets(self) -> list:
+        """主窗口顶层的 AXSheet(只看一层, 约 4ms)。"""
+        return [c for c in (attr(self.window(), "AXChildren") or [])
+                if str(attr(c, "AXRole") or "") == "AXSheet"]
+
     def find_confirm_dialog(self) -> dict | None:
         """查找下单二次确认框。
 
-        同花顺点[确定买入/卖出]后不会直接报单,而是弹出一个内嵌确认框
-        (不是独立 AXWindow,也不是 AXSheet,而是主窗口内的一组控件)。
+        同花顺点[确定买入/卖出]后不会直接报单,而是弹出确认框。
         返回 {'text':摘要, 'confirm':按钮, 'cancel':按钮} 或 None。
+
+        2026-11-29 实测: 确认框挂在主窗口顶层的 AXSheet 下(路径
+        window[100]=AXSheet → [4]=AXButton)。先只扫顶层 sheet(约 12ms),
+        找不到再退回整树扫描(约 110ms) —— 兼容同花顺改版。
         """
-        win = self.window()
+        for sh in self._sheets():
+            dlg = self._confirm_in(sh)
+            if dlg is not None:
+                return dlg
+        return self._confirm_in(self.window())
+
+    def _confirm_in(self, root) -> dict | None:
+        win = root
         found: dict = {}
         detail = []
 
@@ -1280,10 +1325,15 @@ class ThsAX:
         if dlg is None:
             raise AXError("未找到二次确认框")
         text = dlg["text"]
-        self.press(dlg["confirm"])
-        # 确认框消失即视为该步完成,不必盲等满 1.2s
-        wait_until(lambda: self.find_confirm_dialog() is None,
-                   timeout=3.0, interval=0.05, settle=0.1)
+        btn = dlg["confirm"]
+        self.press(btn)
+        # 确认框消失即视为该步完成。盯刚按下的按钮句柄: 框关闭后该元素
+        # 失效, attr 读不到角色(实测 ~0.02s); 原先每 50ms 整树扫描一次
+        # 并多等 0.1s settle, 约 0.15~0.6s。句柄判断不出时再整树确认一次。
+        if wait_until(lambda: attr(btn, "AXRole") is None,
+                      timeout=3.0, interval=0.01) is None:
+            wait_until(lambda: self.find_confirm_dialog() is None,
+                       timeout=1.0, interval=0.05)
         return text
 
     def cancel_order_dialog(self) -> str:
